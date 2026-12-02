@@ -13,10 +13,17 @@ export interface GenerateReplyResult {
   usedFallback: boolean;
 }
 
+// Temporary hardcoded MVP fallback key (server-side only; never exposed to public/widget.js).
+// Remove and rotate this key before ever making the repository public.
+const HARDCODED_MVP_API_KEY =
+  'AQ.Ab8RN6JU9Qx9aG-K-veDFAimPIK2hHljJNOsbHQ9QQUaiyIHgQ';
+
 const DEFAULT_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
 const DEFAULT_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 const MAX_HISTORY_TURNS = 10;
 const MAX_TURN_LENGTH = 1000;
+
+let preferredVertexMode: boolean | null = null;
 
 function buildSystemInstruction(faqMarkdown: string): string {
   const dbStatusLine = isDatabaseConnected()
@@ -78,24 +85,45 @@ function sanitizeHistory(history: unknown): ChatTurn[] {
   return normalized;
 }
 
-function shouldFallback(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return true;
-  const e = err as { status?: number; code?: number; message?: string };
-  const status = e.status ?? e.code;
+function getErrorStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const e = err as { status?: number; code?: number };
+  return typeof e.status === 'number'
+    ? e.status
+    : typeof e.code === 'number'
+      ? e.code
+      : undefined;
+}
+
+function isAuthOrEndpointError(err: unknown): boolean {
+  const status = getErrorStatus(err);
+  if (status === 400 || status === 401 || status === 403) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  return (
+    msg.includes('api key not valid') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('permission denied') ||
+    msg.includes('unauthorized') ||
+    msg.includes('unauthenticated')
+  );
+}
+
+function shouldFallbackModel(err: unknown): boolean {
+  const status = getErrorStatus(err);
 
   if (typeof status === 'number') {
-    // Fallback on rate-limit, server errors, timeout, or unavailable/unrecognized model ID
     if (status === 429 || status === 404 || status === 408 || status >= 500) {
       return true;
     }
-    // Do not fallback on invalid API key (401/403) or malformed request (400)
     if (status === 400 || status === 401 || status === 403) {
       return false;
     }
   }
 
-  const msg = (e.message ?? '').toLowerCase();
-  if (
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  return (
     msg.includes('429') ||
     msg.includes('resource_exhausted') ||
     msg.includes('quota') ||
@@ -105,11 +133,19 @@ function shouldFallback(err: unknown): boolean {
     msg.includes('not found') ||
     msg.includes('503') ||
     msg.includes('500')
-  ) {
-    return true;
+  );
+}
+
+function getVertexModesToTry(apiKey: string): boolean[] {
+  if (process.env.USE_VERTEX_AI === 'true') return [true];
+  if (process.env.USE_VERTEX_AI === 'false') return [false];
+
+  if (preferredVertexMode !== null) {
+    return [preferredVertexMode, !preferredVertexMode];
   }
 
-  return false;
+  // AQ.* keys are commonly issued for Vertex AI Express Mode; AIza* keys for Gemini Developer API.
+  return apiKey.startsWith('AQ.') ? [true, false] : [false];
 }
 
 async function callModel(
@@ -139,17 +175,19 @@ export async function generateLibraryReply(
   message: string,
   rawHistory?: unknown,
 ): Promise<GenerateReplyResult> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || HARDCODED_MVP_API_KEY;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
   const primaryModel = process.env.PRIMARY_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
   const fallbackModel = process.env.FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
+  const modelsToTry =
+    fallbackModel && fallbackModel !== primaryModel
+      ? [primaryModel, fallbackModel]
+      : [primaryModel];
 
-  const ai = new GoogleGenAI({ apiKey });
   const systemInstruction = buildSystemInstruction(getFaqKnowledge());
-
   const history = sanitizeHistory(rawHistory);
   const contents: Content[] = [
     ...history.map((turn) => ({
@@ -162,20 +200,46 @@ export async function generateLibraryReply(
     },
   ];
 
-  try {
-    const reply = await callModel(ai, primaryModel, systemInstruction, contents);
-    return { reply, model: primaryModel, usedFallback: false };
-  } catch (primaryError) {
-    if (!fallbackModel || fallbackModel === primaryModel || !shouldFallback(primaryError)) {
-      throw primaryError;
+  const vertexModes = getVertexModesToTry(apiKey);
+  let lastError: unknown;
+
+  for (let modeIndex = 0; modeIndex < vertexModes.length; modeIndex += 1) {
+    const useVertex = vertexModes[modeIndex];
+    const ai = useVertex
+      ? new GoogleGenAI({ vertexai: true, apiKey })
+      : new GoogleGenAI({ apiKey });
+
+    for (let i = 0; i < modelsToTry.length; i += 1) {
+      const model = modelsToTry[i];
+      try {
+        const reply = await callModel(ai, model, systemInstruction, contents);
+        preferredVertexMode = useVertex;
+        return { reply, model, usedFallback: i > 0 };
+      } catch (err) {
+        lastError = err;
+
+        // If auth/endpoint fails and another client mode is available, switch modes immediately.
+        if (isAuthOrEndpointError(err) && modeIndex < vertexModes.length - 1) {
+          console.warn(
+            `[library-chatbot] Auth/endpoint error with vertexai=${useVertex}; retrying alternate endpoint.`,
+            err instanceof Error ? err.message : err,
+          );
+          break;
+        }
+
+        const hasNextModel = i < modelsToTry.length - 1;
+        if (hasNextModel && shouldFallbackModel(err)) {
+          console.warn(
+            `[library-chatbot] Model "${model}" failed; falling back to "${modelsToTry[i + 1]}".`,
+            err instanceof Error ? err.message : err,
+          );
+          continue;
+        }
+
+        throw err;
+      }
     }
-
-    console.warn(
-      `[library-chatbot] Primary model "${primaryModel}" failed; falling back to "${fallbackModel}".`,
-      primaryError instanceof Error ? primaryError.message : primaryError,
-    );
-
-    const reply = await callModel(ai, fallbackModel, systemInstruction, contents);
-    return { reply, model: fallbackModel, usedFallback: true };
   }
+
+  throw lastError ?? new Error('Failed to generate reply.');
 }
