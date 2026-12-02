@@ -44,20 +44,38 @@ function sanitizeHistory(history: unknown): ChatTurn[] {
     return [];
   }
 
-  const cleaned: ChatTurn[] = [];
+  const normalized: ChatTurn[] = [];
   for (const item of history.slice(-MAX_HISTORY_TURNS)) {
     if (!item || typeof item !== 'object') continue;
     const record = item as Record<string, unknown>;
-    const role = record.role === 'model' || record.role === 'assistant' ? 'model' : record.role === 'user' ? 'user' : null;
+    const role =
+      record.role === 'model' || record.role === 'assistant'
+        ? 'model'
+        : record.role === 'user'
+          ? 'user'
+          : null;
     const rawText = typeof record.text === 'string' ? record.text.trim() : '';
     if (!role || !rawText) continue;
-    cleaned.push({
-      role,
-      text: rawText.slice(0, MAX_TURN_LENGTH),
-    });
+
+    // Ensure history always starts with a user turn
+    if (normalized.length === 0 && role !== 'user') continue;
+
+    const text = rawText.slice(0, MAX_TURN_LENGTH);
+    const prev = normalized[normalized.length - 1];
+    if (prev && prev.role === role) {
+      // Merge consecutive turns of the same role to preserve strict user/model alternation
+      prev.text = `${prev.text}\n${text}`.slice(0, MAX_TURN_LENGTH);
+    } else {
+      normalized.push({ role, text });
+    }
   }
 
-  return cleaned;
+  // Drop a trailing user turn because the current user message is appended right after
+  if (normalized.length > 0 && normalized[normalized.length - 1].role === 'user') {
+    normalized.pop();
+  }
+
+  return normalized;
 }
 
 function shouldFallback(err: unknown): boolean {
